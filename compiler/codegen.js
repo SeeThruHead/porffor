@@ -184,6 +184,68 @@ const emitIf = (scope, cond, thenFn, elseFn = null) => {
   stmt(scope, If(cond, then, els));
 };
 
+// profile-guided types: --type-record=<file> counts the runtime type seen at each site,
+// --type-profile=<file> specialises a site for its dominant types behind a type check, --type-hints=<file> adds
+// facts from elsewhere (checked: guarded like a profile, trusted: no check), keyed `kind:module:start-end`
+let pgoSites = [], pgoFacts = null, pgoUnitNames = Object.create(null);
+const PGO_MIN = 32, PGO_SHARE = 0.98;
+const pgoKey = (scope, decl, kind) => `${kind}:${pgoUnitNames[unitOf(scope)] ?? unitOf(scope)}:${decl.start}-${decl.end}`;
+const pgoOn = scope => !scope.internal && !globalThis.precompile;
+const pgoRecord = (scope, decl, kind, value) => {
+  if (!Prefs.typeRecord || !pgoOn(scope) || isRawNum(value)) return;
+  if (!pgoSites.length) rawHead.push(PGO_RUNTIME(Prefs.typeRecord));
+  scope.locals.pgo_t ??= { type: T.i32 };
+  stmt(scope, Assign(Local('pgo_t', T.i32), JvType(value)));
+  stmt(scope, RawC(`porf_pgo_hit(${pgoSites.push(pgoKey(scope, decl, kind)) - 1}u, (unsigned)pgo_t)`));
+};
+const PGO_RUNTIME = file => `#include <stdio.h>
+static unsigned porf_pgo_counts[65536][256];
+static void porf_pgo_dump(void) {
+  FILE *f = fopen(${JSON.stringify(file)}, "w");
+  if (!f) return;
+  for (unsigned s = 0; s < 65536; s++) for (unsigned t = 0; t < 256; t++)
+    if (porf_pgo_counts[s][t]) fprintf(f, "%u %u %u\\n", s, t, porf_pgo_counts[s][t]);
+  fclose(f);
+}
+static void porf_pgo_hit(unsigned site, unsigned type) {
+  static int armed = 0;
+  if (!armed) { armed = 1; atexit(porf_pgo_dump); }
+  porf_pgo_counts[site & 65535][type & 255]++;
+}`;
+const pgoLoad = () => {
+  if (pgoFacts) return pgoFacts;
+  const read = file => file ? JSON.parse(globalThis.process.getBuiltinModule('node:fs').readFileSync(file, 'utf8')) : {};
+  const profile = read(Prefs.typeProfile), hints = read(Prefs.typeHints);
+  pgoFacts = Object.create(null);
+  for (const key in profile) {
+    const counts = profile[key];
+    let total = 0, best = null;
+    for (const t in counts) {
+      total += counts[t];
+      if (best == null || counts[t] > counts[best]) best = t;
+    }
+    if (total >= PGO_MIN && counts[best] / total >= PGO_SHARE) pgoFacts[key] = { type: +best, trusted: false };
+  }
+  // a hint is a static fact: it wins over the profile, and only a trusted one drops the check
+  for (const key in hints) pgoFacts[key] = { type: TYPES[hints[key].type] ?? +hints[key].type, trusted: !!hints[key].trusted };
+  return pgoFacts;
+};
+// --type-guard-all[=kinds]: every site guarded for its likeliest type, to test each fallback; --type-guard-from/to pick a range of sites,
+// --type-guard-noop makes the fast path the slow path, to tell a wrong fast path from a change in code shape
+let pgoGuardIndex = 0;
+const pgoGuardInRange = () => {
+  const i = pgoGuardIndex++;
+  return i >= (Prefs.typeGuardFrom ?? 0) && i < (Prefs.typeGuardTo ?? Infinity);
+};
+const pgoGuardAll = kind => (typeof Prefs.typeGuardAll === 'string' && !Prefs.typeGuardAll.split(',').includes(kind)) || !pgoGuardInRange() ? null
+  : { type: kind === 'get' || kind === 'set' ? TYPES.object : TYPES.number, trusted: false };
+const pgoFact = (scope, decl, kind) => {
+  if (!pgoOn(scope)) return null;
+  if (Prefs.typeGuardAll) return pgoGuardAll(kind);
+  return Prefs.typeProfile || Prefs.typeHints ? pgoLoad()[pgoKey(scope, decl, kind)] ?? null : null;
+};
+const pgoStats = { guarded: 0, trusted: 0 };
+
 // a BigInt dispatch: precompiled builtins only keep it for programs that use BigInts
 const emitBigIntIf = (scope, cond, bigFn, otherFn) => {
   if (!globalThis.precompile) return emitIf(scope, cond, bigFn, otherFn);
@@ -1405,7 +1467,47 @@ const generateBinaryExp = (scope, decl) => {
     left = exact ? valNumber(Convert(T.f64, snapshot(scope, exact[0]), 0)) : snapshot(scope, left);
   }
   const right = generate(scope, decl.right);
-  return performOp(scope, decl.operator, left, right, leftType, getNodeType(scope, decl.right));
+  return pgoOp(scope, decl, left, right, leftType, getNodeType(scope, decl.right));
+};
+
+// identity is the pointer for these, so === on two of the same type is one compare
+const PGO_IDENTITY = new Set([ TYPES.object, TYPES.function, TYPES.symbol, TYPES.array, TYPES.undefined ]);
+const pgoOp = (scope, decl, left, right, leftType, rightType) => {
+  const op = decl.operator;
+  if ((leftType != null && rightType != null) || globalThis.precompile) return performOp(scope, op, left, right, leftType, rightType);
+  if (Prefs.typeRecord && pgoOn(scope)) {
+    const l = reuse(scope, left), r = reuse(scope, right);
+    if (leftType == null) pgoRecord(scope, decl, 'opl', l);
+    if (rightType == null) pgoRecord(scope, decl, 'opr', r);
+    return performOp(scope, op, l, r, leftType, rightType);
+  }
+
+  const lf = leftType == null && !isRawNum(left) ? pgoFact(scope, decl, 'opl') : null;
+  const rf = rightType == null && !isRawNum(right) ? pgoFact(scope, decl, 'opr') : null;
+  const lt = lf?.type ?? leftType ?? (isRawNum(left) ? TYPES.number : null), rt = rf?.type ?? rightType ?? (isRawNum(right) ? TYPES.number : null);
+  const eqEq = op === '===' || op === '!==' || op === '==' || op === '!=';
+  const useful = (lt === TYPES.number && rt === TYPES.number) || (eqEq && lt === rt && PGO_IDENTITY.has(lt));
+  if ((!lf && !rf) || !useful) return performOp(scope, op, left, right, leftType, rightType);
+
+  const l = reuse(scope, left), r = reuse(scope, right);
+  const fast = () => {
+    if (lt !== TYPES.number) {
+      const same = Bin('==', T.u32, JvPtr(l), JvPtr(r));
+      return Box(op[0] === '!' ? Un('!', T.i32, same) : same, Const(T.i32, TYPES.boolean));
+    }
+    return Prefs.typeGuardNoop ? performOp(scope, op, l, r, leftType, rightType) : performOp(scope, op, l, r, lt, rt);
+  };
+  const checks = [ lf && !lf.trusted ? Bin('==', T.i32, JvType(l), Const(T.i32, lt)) : null, rf && !rf.trusted ? Bin('==', T.i32, JvType(r), Const(T.i32, rt)) : null ].filter(Boolean);
+  if (!checks.length) {
+    pgoStats.trusted++;
+    return fast();
+  }
+  pgoStats.guarded++;
+  const res = tmp(scope, T.jsval);
+  emitIf(scope, checks.reduce((a, b) => Bin('&&', T.i32, a, b)),
+    () => assign(scope, res, coerceValue(fast(), T.jsval)),
+    () => assign(scope, res, coerceValue(performOp(scope, op, l, r, leftType, rightType), T.jsval)));
+  return res;
 };
 
 const usesAnyType = types => {
@@ -3664,7 +3766,12 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const key = reuse(scope, keyOf());
       const set = value => {
         if (hash == null) return builtinCall(scope, setBuiltin, [ obj, key, value ]);
-        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), object.type === 'ThisExpression');
+        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) {
+          if (objectKnown == null) pgoRecord(scope, decl.left, 'set', obj);
+          const fact = objectKnown == null ? pgoFact(scope, decl.left, 'set') : null;
+          if (fact?.type === TYPES.object) pgoStats[fact.trusted ? 'trusted' : 'guarded']++;
+          return icSet(scope, obj, key, value, icSlot(scope), object.type === 'ThisExpression' || fact?.type === TYPES.object);
+        }
         return builtinCall(scope, setBuiltin + '_withHash', [ obj, key, value, Const(T.i32, hash) ]);
       };
       if (op === '+' && knownType(scope, getNodeType(scope, decl.right)) !== TYPES.number) return ropeMemberAppend(scope, obj, key, hash, decl.right, setBuiltin === '__Porffor_object_setStrict', set);
@@ -5364,7 +5471,14 @@ const generateMember = (scope, decl, objValue = null) => {
     const key = prop[N_TYPE] === T.jsval ? prop : valNumber(prop);
     if (hash == null) return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), decl.object.type === 'ThisExpression');
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) {
+      if (known == null) pgoRecord(scope, decl, 'get', obj);
+      // a site that was always an object takes the inline own hit, the check is the shape compare it already does
+      const fact = known == null ? pgoFact(scope, decl, 'get') : null;
+      const inline = decl.object.type === 'ThisExpression' || fact?.type === TYPES.object || (known === TYPES.object && !!Prefs.typeInlineKnown);
+      if (fact?.type === TYPES.object) pgoStats[fact.trusted ? 'trusted' : 'guarded']++;
+      return icGet(scope, obj, key, icSlot(scope), inline);
+    }
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
@@ -6793,6 +6907,11 @@ export default (program, opts = {}) => {
   onFinalize(() => resolveMemberDemands(topLevelFunc));
   currentFuncIndex = 0;
   icSites = Object.create(null);
+  pgoSites = [];
+  pgoGuardIndex = 0;
+  pgoFacts = null;
+  pgoUnitNames = Object.fromEntries((program._units ?? []).map(u => [ u.id, u.name ]));
+  pgoStats.guarded = pgoStats.trusted = 0;
   sharedFuncs = new Map();
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);
   globalInfer = Object.create(null);
@@ -6972,6 +7091,9 @@ export default (program, opts = {}) => {
   for (const unit in icSites) data[icSites[unit].chunk].length = ((icSites[unit].site - 1) % 256 + 1) * IC_SLOT;
 
   if (builtinGlobalInits.length !== 0) topLevelFunc.body.unshift(...builtinGlobalInits);
+
+  if (Prefs.typeRecord && !globalThis.precompile) globalThis.process.getBuiltinModule('node:fs').writeFileSync(Prefs.typeRecord + '.sites.json', JSON.stringify(pgoSites));
+  if ((Prefs.typeProfile || Prefs.typeHints) && !globalThis.precompile) console.log(`type facts: ${pgoStats.guarded} guarded sites, ${pgoStats.trusted} trusted sites`);
 
   // render input: funcs indexed by func.index, ungenerated ones null (tree-shaken to a trapping stub), globals as {name, type}
   const renderFuncs = [];
