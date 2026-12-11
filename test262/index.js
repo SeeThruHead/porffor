@@ -19,7 +19,7 @@ const parseOnly = process.argv.includes('--parse-only');
 const resultsPath = join(__dirname, parseOnly ? 'parse-results.json' : 'results.json');
 const diffPath = join(__dirname, parseOnly ? 'parse-diff.json' : 'diff.json');
 const changedSetPath = join(__dirname, parseOnly ? 'parse-changed-set.json' : 'changed-set.json');
-const execTimeout = 5000;
+const execTimeout = Number(process.env.EXEC_TIMEOUT ?? 5000);
 const stackSoftLimit = () => {
   try {
     const soft = execSync('ulimit -s', { encoding: 'utf8' }).trim();
@@ -1133,6 +1133,7 @@ if (cluster.isPrimary) {
     };
 
     let contents = test.contents;
+    if (process.env.DUMP_TEST) fs.writeFileSync(process.env.DUMP_TEST, contents);
     if (debugAsserts) contents = contents
       .replace('var assert = mustBeTrue => {', 'var assert = (mustBeTrue, msg) => {')
       .replaceAll('(actual, expected) => {', '(actual, expected, msg) => {')
@@ -1158,6 +1159,7 @@ if (cluster.isPrimary) {
       const out = render({ ...cg, prefs: { ...cg.prefs, d: true } });
       job.c = typeof out === 'string' ? out : out.c;
       job.c = '#define PORF_IGNORE_UNHANDLED_REJECTIONS 1\n' + job.c;
+      if (process.env.DUMP_C) fs.writeFileSync(process.env.DUMP_C, job.c);
       if (profile) job.addProfile(3, performance.now() - t);
     } catch (e) {
       job.error = e;
